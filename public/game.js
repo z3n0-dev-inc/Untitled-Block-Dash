@@ -342,6 +342,7 @@ let player = {
   onGround: false,
   gravityDir: 1,   // 1 = normal, -1 = flipped
   dead: false,
+  lastSafeY: 0,
   trail: [],
   particles: []
 };
@@ -356,9 +357,13 @@ let speedMult = 1.0;
 let globalSpeed = 1.0;
 let lastTime = 0;
 let fps = 0, fpsCount = 0, fpsTimer = 0;
+const MAX_DT = 0.05;
+const PHYSICS_STEP = 1 / 120;
+const PHYSICS_MAX_STEPS = 6;
 
 // Saw angles
 let sawAngle = 0;
+let runtimeLevel = null;
 
 // ─── COSMETICS DATA ───────────────────────────────────────────
 const COLORS = [
@@ -576,6 +581,40 @@ function isLevelUnlocked(id) {
   return state.completedLevels.includes(id - 1);
 }
 
+function preprocessLevel(level) {
+  const sorted = level.segments
+    .map((obs, index) => ({ ...obs, _idx: index }))
+    .sort((a, b) => a.x - b.x);
+  return {
+    sorted,
+    lastPortalUse: new Map(),
+    lastPadUse: new Map(),
+    lastOrbUse: new Map(),
+    activeStart: 0
+  };
+}
+
+function getActiveObstacleWindow(runtime, camLeft, width) {
+  const minX = camLeft - 240;
+  const maxX = camLeft + width + 240;
+  const segs = runtime.sorted;
+
+  while (runtime.activeStart > 0 && segs[runtime.activeStart - 1]?.x >= minX) {
+    runtime.activeStart--;
+  }
+  while (runtime.activeStart < segs.length && segs[runtime.activeStart].x < minX) {
+    runtime.activeStart++;
+  }
+
+  const active = [];
+  for (let i = runtime.activeStart; i < segs.length; i++) {
+    const obs = segs[i];
+    if (obs.x > maxX) break;
+    active.push(obs);
+  }
+  return active;
+}
+
 // ─── GAME INIT ─────────────────────────────────────────────────
 function startLevel(levelId, practice = false) {
   const level = LEVELS.find(l => l.id === levelId);
@@ -584,6 +623,7 @@ function startLevel(levelId, practice = false) {
   state.currentLevel = level;
   state.practiceMode = practice;
   state.practiceCheckpoints = [];
+  runtimeLevel = preprocessLevel(level);
 
   initAudio();
 
@@ -633,6 +673,7 @@ function resetPlayer() {
   player.dead = false;
   player.trail = [];
   player.particles = [];
+  player.lastSafeY = player.y;
 }
 
 function startPractice() {
@@ -642,7 +683,7 @@ function startPractice() {
 // ─── MAIN GAME LOOP ────────────────────────────────────────────
 function gameLoop(timestamp) {
   if (!gameRunning) return;
-  const dt = Math.min((timestamp - lastTime) / 1000, 0.05);
+  const dt = Math.min((timestamp - lastTime) / 1000, MAX_DT);
   lastTime = timestamp;
 
   // FPS counter
@@ -669,51 +710,144 @@ function update(dt) {
   const PLAYER_SPEED = 380 * speedMult;
   const GND = GROUND_Y();
 
-  // Move camera & player X
+  // Move camera & player X (fixed screen position)
   camX += PLAYER_SPEED * dt;
-  player.x = 100; // Player stays at fixed X on screen
+  player.x = 100;
 
-  // Apply gravity
-  player.vy += GRAVITY * player.gravityDir * dt;
-  player.y += player.vy * dt;
+  // Stable physics steps reduce tunneling at low FPS
+  const steps = Math.min(Math.ceil(dt / PHYSICS_STEP), PHYSICS_MAX_STEPS);
+  const stepDt = dt / steps;
+  const stepVelScale = dt > 0 ? stepDt / dt : 1;
+  player.onGround = false;
 
-  // Ground collision
-  if (player.gravityDir === 1) {
-    if (player.y + player.size >= GND) {
-      player.y = GND - player.size;
-      player.vy = 0;
-      player.onGround = true;
+  for (let step = 0; step < steps; step++) {
+    const prevY = player.y;
+
+    player.vy += GRAVITY * player.gravityDir * stepDt;
+    player.y += player.vy * stepDt;
+
+    // Ground / ceiling bounds
+    if (player.gravityDir === 1) {
+      if (player.y + player.size >= GND) {
+        player.y = GND - player.size;
+        player.vy = 0;
+        player.onGround = true;
+      } else if (player.y <= CEIL_Y + 20) {
+        die();
+        return;
+      }
     } else {
-      player.onGround = false;
+      if (player.y <= CEIL_Y + 20) {
+        player.y = CEIL_Y + 20;
+        player.vy = 0;
+        player.onGround = true;
+      } else if (player.y + player.size >= GND) {
+        die();
+        return;
+      }
     }
-    // Ceiling
-    if (player.y <= CEIL_Y + 20) {
-      die();
-      return;
+
+    // Level obstacles collision
+    const obstacles = runtimeLevel
+      ? getActiveObstacleWindow(runtimeLevel, camX, canvas.width)
+      : level.segments;
+    const now = performance.now();
+    const playerHitX = player.x + 6;
+    const playerHitY = player.y + 6;
+    const playerHitSize = player.size - 12;
+
+    for (const obs of obstacles) {
+      const screenX = obs.x - camX;
+
+      if (obs.type === 'block' || obs.type === 'platform') {
+        const bx = screenX;
+        const by = GND - obs.y - obs.h;
+        const bw = obs.w;
+        const bh = obs.h;
+        if (!rectOverlap(playerHitX, playerHitY, playerHitSize, playerHitSize, bx, by, bw, bh)) continue;
+
+        const prevBottom = prevY + player.size;
+        const currBottom = player.y + player.size;
+        const prevTop = prevY;
+        const currTop = player.y;
+        const topLanding = player.gravityDir === 1 && player.vy > 0 && prevBottom <= by + 3 && currBottom >= by;
+        const bottomLanding = player.gravityDir === -1 && player.vy < 0 && prevTop >= by + bh - 3 && currTop <= by + bh;
+
+        if (topLanding) {
+          player.y = by - player.size;
+          player.vy = 0;
+          player.onGround = true;
+        } else if (bottomLanding) {
+          player.y = by + bh;
+          player.vy = 0;
+          player.onGround = true;
+        } else {
+          die();
+          return;
+        }
+      } else if (obs.type === 'spike') {
+        const sx = screenX;
+        const sy = GND - (obs.y || 0) - 40;
+        if (rectOverlap(playerHitX, playerHitY, playerHitSize, playerHitSize, sx + 6, sy + 6, 18, 28)) {
+          die();
+          return;
+        }
+      } else if (obs.type === 'orb') {
+        const ox = screenX + 20;
+        const oy = GND - obs.y - 20;
+        const dist = Math.hypot((player.x + player.size / 2) - ox, (player.y + player.size / 2) - oy);
+        const lastUse = runtimeLevel?.lastOrbUse.get(obs._idx) || 0;
+        if (dist < 34 && jumpHeld && now - lastUse > 160) {
+          player.vy = JUMP_VEL * player.gravityDir;
+          player.onGround = false;
+          runtimeLevel?.lastOrbUse.set(obs._idx, now);
+          sfxOrb();
+          spawnParticles(ox, oy, obs.color || '#ffff00', 8);
+        }
+      } else if (obs.type === 'pad') {
+        const px2 = screenX;
+        const py2 = GND - 20;
+        const lastUse = runtimeLevel?.lastPadUse.get(obs._idx) || 0;
+        if (rectOverlap(player.x, player.y, player.size, player.size, px2, py2, 60, 20) && now - lastUse > 180) {
+          player.vy = JUMP_VEL * 1.4 * player.gravityDir;
+          player.onGround = false;
+          runtimeLevel?.lastPadUse.set(obs._idx, now);
+          sfxOrb();
+        }
+      } else if (obs.type === 'saw') {
+        const sx = screenX + 20;
+        const sy = GND - obs.y - obs.r;
+        const dist = Math.hypot((player.x + player.size / 2) - sx, (player.y + player.size / 2) - sy);
+        if (dist < obs.r + player.size / 2 - 10) {
+          die();
+          return;
+        }
+      } else if (obs.type === 'portal_gravity') {
+        const px2 = screenX;
+        const py2 = GND - obs.h;
+        const lastUse = runtimeLevel?.lastPortalUse.get(obs._idx) || 0;
+        if (rectOverlap(player.x, player.y, player.size, player.size, px2, py2, 40, obs.h) && now - lastUse > 220) {
+          player.gravityDir *= -1;
+          runtimeLevel?.lastPortalUse.set(obs._idx, now);
+          spawnParticles(player.x + player.size / 2, player.y + player.size / 2, '#00d4ff', 12);
+        }
+      }
     }
-  } else {
-    // Gravity flipped
-    if (player.y <= CEIL_Y + 20) {
-      player.y = CEIL_Y + 20;
-      player.vy = 0;
-      player.onGround = true;
-    } else {
-      player.onGround = false;
+
+    if (player.onGround) {
+      player.lastSafeY = player.y;
     }
-    if (player.y + player.size >= GND) {
-      die(); return;
-    }
+
+    if (player.dead) return;
+    player.vy *= (1 - 0.006 * stepVelScale);
   }
 
-  // Rotation
+  // Rotation + saw animation
   if (!player.onGround) {
     player.rotation += 360 * dt * (player.gravityDir === 1 ? 1 : -1);
   } else {
-    // Snap to nearest 90°
     player.rotation = Math.round(player.rotation / 90) * 90;
   }
-
-  // Saw rotation
   sawAngle += 180 * dt;
 
   // Trail
@@ -730,81 +864,6 @@ function update(dt) {
     p.life -= dt;
     return p.life > 0;
   });
-
-  // Level obstacles collision
-  const obstacles = level.segments;
-  const GND_SCREEN = GND;
-  const WORLD_X = camX; // world x at screen left edge
-
-  for (const obs of obstacles) {
-    const screenX = obs.x - WORLD_X + 0; // world → screen offset
-    // Cull far away
-    if (screenX > canvas.width + 100 || screenX < -200) continue;
-
-    if (obs.type === 'block' || obs.type === 'platform') {
-      const bx = screenX;
-      const by = GND_SCREEN - obs.y - obs.h;
-      const bw = obs.w;
-      const bh = obs.h;
-      if (rectOverlap(player.x+4, player.y+4, player.size-8, player.size-8,
-                      bx, by, bw, bh)) {
-        // Check if landing on top
-        const prevBottom = player.y + player.size - player.vy * (1/60);
-        if (prevBottom <= by + 5 && player.gravityDir === 1 && player.vy > 0) {
-          player.y = by - player.size;
-          player.vy = 0;
-          player.onGround = true;
-        } else if (prevBottom >= by + bh - 5 && player.gravityDir === -1 && player.vy < 0) {
-          player.y = by + bh;
-          player.vy = 0;
-          player.onGround = true;
-        } else {
-          die(); return;
-        }
-      }
-    }
-    else if (obs.type === 'spike') {
-      const sx = screenX, sy = GND_SCREEN - 40;
-      const sw = 30, sh = 40;
-      // Tighter spike hitbox
-      if (rectOverlap(player.x+10, player.y+10, player.size-20, player.size-20,
-                      sx+5, sy, sw-10, sh)) {
-        die(); return;
-      }
-    }
-    else if (obs.type === 'orb') {
-      const ox = screenX + 20, oy = GND_SCREEN - obs.y - 20;
-      const dist = Math.hypot((player.x+player.size/2)-ox, (player.y+player.size/2)-oy);
-      if (dist < 35 && jumpHeld) {
-        player.vy = JUMP_VEL * player.gravityDir;
-        player.onGround = false;
-        sfxOrb();
-        spawnParticles(ox, oy, obs.color || '#ffff00', 8);
-      }
-    }
-    else if (obs.type === 'pad') {
-      const px2 = screenX, py2 = GND_SCREEN - 20;
-      if (rectOverlap(player.x, player.y, player.size, player.size, px2, py2, 60, 20)) {
-        player.vy = JUMP_VEL * 1.5 * player.gravityDir;
-        player.onGround = false;
-        sfxOrb();
-      }
-    }
-    else if (obs.type === 'saw') {
-      const sx = screenX + 20, sy = GND_SCREEN - obs.y - obs.r;
-      const dist = Math.hypot((player.x+player.size/2)-sx, (player.y+player.size/2)-sy);
-      if (dist < obs.r + player.size/2 - 10) {
-        die(); return;
-      }
-    }
-    else if (obs.type === 'portal_gravity') {
-      const px2 = screenX, py2 = GND_SCREEN - obs.h;
-      if (rectOverlap(player.x, player.y, player.size, player.size, px2, py2, 40, obs.h)) {
-        player.gravityDir *= -1;
-        spawnParticles(player.x+player.size/2, player.y+player.size/2, '#00d4ff', 12);
-      }
-    }
-  }
 
   // Level completion check
   const levelLength = getLevelLength();
@@ -947,10 +1006,12 @@ function drawGround(level, GND) {
 }
 
 function drawLevelObjects(level, GND) {
-  const WORLD_X = camX;
+  const visibleObstacles = runtimeLevel
+    ? getActiveObstacleWindow(runtimeLevel, camX, canvas.width)
+    : level.segments;
 
-  for (const obs of level.segments) {
-    const screenX = obs.x - WORLD_X;
+  for (const obs of visibleObstacles) {
+    const screenX = obs.x - camX;
     if (screenX > canvas.width + 200 || screenX < -200) continue;
 
     ctx.save();
